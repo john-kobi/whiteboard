@@ -1,12 +1,14 @@
 const $ = i => document.getElementById(i), uid = () => Math.random().toString(36).slice(2, 10);
 // Notebook id lives in the URL hash: share the link and others join the same notebook.
-let nb = location.hash.slice(1);
-if (!nb) { nb = uid().slice(0, 6); location.hash = nb; }
-addEventListener('hashchange', () => location.reload());
+// Notebook name comes from ?nb=name (old #name links still work); with neither, a new random notebook is created.
+const cl = s => String(s).replace(/[^\w-]/g, '').slice(0, 40);
+const nb = cl(new URLSearchParams(location.search).get('nb') || location.hash.slice(1)) || uid().slice(0, 6);
+const link = () => location.origin + location.pathname + '?nb=' + nb;
+try { history.replaceState(null, '', '?nb=' + nb); } catch (e) {}
 
 const cv = $('cv'), g = cv.getContext('2d'), Lc = document.createElement('canvas'), L = Lc.getContext('2d');
 let boards = [{ id: 'b1', name: 'Board 1' }], strokes = { b1: [] }, cur = 'b1', tool = 'pen';
-let v = { x: 0, y: 0, k: 1 }, dpr = 1, dirty = 1, ws, cs = null, pan = null, zm = null;
+let v = { x: 0, y: 0, k: 1 }, dpr = 1, dirty = 1, ws, cs = null, pan = null, zm = null, ready = 0;
 const S = { pen: 4, eraser: 24 }, HS = {}, P = new Map(), G = { on: 1, t: 1, c: '#d0d7e2', sp: 40 };
 const hs = () => HS[cur] || (HS[cur] = { u: [], r: [] });
 const cc = () => (tool === 'hand' ? 'grab' : 'crosshair');
@@ -15,21 +17,26 @@ function rs() { dpr = devicePixelRatio || 1; cv.width = Lc.width = innerWidth * 
 addEventListener('resize', rs); rs();
 
 // ---------- networking ----------
+function setReady(r) {
+  ready = r; if (!r) cs = null;
+  $('msg').hidden = !!r; $('st').style.color = r ? '#2a2' : '#d33'; $('st').title = r ? 'Live' : 'Offline';
+}
 function conn() {
   try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host); }
-  catch { $('st').style.color = '#d33'; $('st').title = 'Not connected: open the server URL (e.g. http://localhost:3000), not the .html file'; return; }
-  ws.onopen = () => { $('st').style.color = '#2a2'; ws.send(JSON.stringify({ t: 'join', nb })); };
+  catch (e) { $('msg').textContent = 'Not connected: open the server URL (e.g. http://localhost:3000), not the .html file.'; return; }
+  ws.onopen = () => ws.send(JSON.stringify({ t: 'join', nb }));
   ws.onmessage = e => on(JSON.parse(e.data));
-  ws.onclose = () => { $('st').style.color = '#d33'; setTimeout(conn, 1500); };
+  ws.onclose = () => { setReady(0); setTimeout(conn, 1500); };
 }
-const send = o => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+// Only send once the server has confirmed the notebook (drawing is disabled until then, so nothing is silently lost).
+const send = o => { if (ready && ws.readyState === 1) ws.send(JSON.stringify(o)); };
 function on(d) {
   const A = d.b && (strokes[d.b] || (strokes[d.b] = []));
-  if (d.t === 'init') { boards = d.boards; strokes = d.strokes; if (!boards.some(b => b.id === cur)) cur = boards[0].id; tabs(); ub(); }
+  if (d.t === 'init') { boards = d.boards; strokes = d.strokes; if (!boards.some(b => b.id === cur)) cur = boards[0].id; tabs(); ub(); setReady(1); }
   else if (d.t === 'board') { if (!boards.some(b => b.id === d.id)) { boards.push({ id: d.id, name: d.name }); strokes[d.id] = []; tabs(); } }
   else if (d.t === 'ren') { const b = boards.find(b => b.id === d.id); if (b) { b.name = d.name; tabs(); } }
   else if (d.t === 'add') A.push(d.s);
-  else if (d.t === 'pts') { const s = A.findLast(s => s.id === d.id); if (s) s.p.push(...d.p); }
+  else if (d.t === 'pts') { let s; for (let i = A.length - 1; i >= 0; i--) if (A[i].id === d.id) { s = A[i]; break; } if (s) for (const q of d.p) s.p.push(q); }
   else if (d.t === 'del') strokes[d.b] = A.filter(s => !d.ids.includes(s.id));
   dirty = 1;
 }
@@ -47,8 +54,8 @@ function ap(a) {
 }
 const ub = () => { const h = hs(); $('un').disabled = !h.u.length; $('re').disabled = !h.r.length; };
 const pushU = a => { const h = hs(); h.u.push(a); h.r = []; ub(); };
-$('un').onclick = () => { const h = hs(), a = h.u.pop(); if (a) { ap({ b: a.b, add: a.rem, rem: a.add }); h.r.push(a); } ub(); };
-$('re').onclick = () => { const h = hs(), a = h.r.pop(); if (a) { ap(a); h.u.push(a); } ub(); };
+$('un').onclick = () => { if (!ready) return; const h = hs(), a = h.u.pop(); if (a) { ap({ b: a.b, add: a.rem, rem: a.add }); h.r.push(a); } ub(); };
+$('re').onclick = () => { if (!ready) return; const h = hs(), a = h.r.pop(); if (a) { ap(a); h.u.push(a); } ub(); };
 addEventListener('keydown', e => {
   if (!(e.ctrlKey || e.metaKey)) return;
   const k = e.key.toLowerCase();
@@ -94,7 +101,7 @@ cv.onpointerdown = e => {
   cv.setPointerCapture(e.pointerId); P.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (P.size > 1) { endDraw(); pan = null; zm = gm(); return; }
   if (tool === 'hand' || e.button === 1) { pan = 1; cv.style.cursor = 'grabbing'; return; }
-  if (e.button) return;
+  if (e.button || !ready) return;
   const p = pt(e);
   if (tool === 'pen' || $('em').value === 'p') {
     const s = { id: uid(), c: $('col').value, w: S[tool] / v.k, e: tool === 'eraser' ? 1 : 0, p: [p] };
@@ -185,9 +192,11 @@ $('gt').oninput = e => { G.t = +e.target.value; dirty = 1; };
 $('gs').oninput = e => { G.sp = +e.target.value; dirty = 1; };
 $('gc').oninput = e => { G.c = e.target.value; dirty = 1; };
 $('sh').onclick = async () => {
-  try { await navigator.clipboard.writeText(location.href); $('sh').textContent = '✔ Copied'; }
-  catch { prompt('Copy this link to invite others', location.href); }
+  try { await navigator.clipboard.writeText(link()); $('sh').textContent = '✔ Copied'; }
+  catch { prompt('Copy this link to invite others', link()); }
   setTimeout(() => { $('sh').textContent = '🔗 Share'; }, 1500);
 };
 
+$('nbn').value = nb;
+$('nbn').onchange = e => { const n = cl(e.target.value); if (n) location.search = '?nb=' + n; };
 setTool('pen'); tabs(); ub(); render(); conn();
